@@ -1,6 +1,6 @@
 // 影片刮削器 —— 冒烟测试
 //
-// 直接放在 test/ 目录，`flutter test` 就能跑，不需要先拆分 main.dart：
+// 直接放在 test/ 目录，`flutter test` 就能跑：
 // extractCode / codeTags / safeName / folderPartsFor / buildNfo / applyNfo /
 // organizeInto / LocalFs / Movie / LibItem 都是公开的顶层声明。
 //
@@ -13,7 +13,12 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:video_scraper/main.dart';
+import 'package:video_scraper/src/fs.dart';
+import 'package:video_scraper/src/library.dart';
+import 'package:video_scraper/src/models.dart';
+import 'package:video_scraper/src/nfo.dart';
+import 'package:video_scraper/src/organize.dart';
+import 'package:video_scraper/src/ui/library_page.dart' show paginate;
 
 void main() {
   // ───────────────────────── 1. 番号识别 ─────────────────────────
