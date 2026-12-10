@@ -660,4 +660,1217 @@ class _HomePageState extends State<HomePage> {
     _batch = null;
     _log('🎉 完成：成功 $ok，失败 $fail'
         '${_failed.isNotEmpty ? '（可点下方按钮手动输入番号重试）' : ''}');
-    if (mounted) setState(() => _running = f
+    if (mounted) setState(() => _running = false);
+    unawaited(libStore.rescan());
+  }
+
+  /// 返回 0=成功 1=跳过 2=失败
+  Future<int> _processOne(Net net, Fs fs, String vpath,
+      {String? forceNum, bool dry = false, bool overwrite = false}) async {
+    final name = p.basename(vpath);
+    final stem = p.basenameWithoutExtension(vpath);
+    var base = p.withoutExtension(vpath);
+
+    if (s.skipExisting && !overwrite && await fs.exists('$base.nfo')) {
+      _log('⏭ 已有 NFO，跳过：$name');
+      return 1;
+    }
+    final num = forceNum ?? extractCode(name);
+    if (num == null) {
+      _failReason = '未识别番号';
+      _log('❓ 未识别番号：$name');
+      return 2;
+    }
+    _log('🔎 $num   ($name)');
+
+    final Movie m;
+    final cached = _cache[num];
+    if (cached != null) {
+      _log('   · 本次已查询过这个番号，直接复用资料');
+      m = cached;
+    } else {
+      final got = await _scrapeAll(net, num);
+      if (!got.any((e) => e.hasMeta)) {
+        _failReason = '所有来源都没查到';
+        _log('   ✖ 所有来源都没查到资料');
+        return 2;
+      }
+      m = mergeAll(num, got);
+      _cache[num] = m;
+    }
+    final tags = codeTags(name);
+
+    if (s.translate) await _translateMovie(net, m);
+
+    // 试运行：只预览，不改动任何文件
+    final parts = folderPartsFor(m, s.folderTpl, stem);
+    if (dry) {
+      final dest = _destDir(parts, vpath);
+      final where = !s.organize
+          ? '不整理'
+          : (p.equals(p.dirname(vpath), dest)
+              ? '已在正确的文件夹里'
+              : '将移动到 ${parts.join('/')}/');
+      final will = [
+        'NFO',
+        if (s.downloadCover) '封面',
+        if (s.downloadStills) '剧照(${m.stills.length})',
+        if (s.downloadSub) '字幕',
+      ].join('+');
+      _log('📋 ${m.displayTitle}\n   来源：${m.sources.join(' + ')}\n'
+          '   $where；将生成：$will');
+      return 0;
+    }
+
+    // 整理：新建文件夹，把视频和同名附属文件移进去
+    var organized = '';
+    if (s.organize) {
+      final destDir = _destDir(parts, vpath);
+      try {
+        final moved = await organizeInto(fs, vpath, destDir,
+            moves: _batch?['moves'] as List?,
+            newDirs: _batch?['dirs'] as List?);
+        base = p.withoutExtension(moved);
+        organized = parts.join('/');
+      } catch (e) {
+        _log('   ⚠️ 整理失败：${errText(e)}（资料仍保存在原位置）');
+      }
+    }
+
+    var coverOk = false;
+    if (s.downloadCover && m.covers.isNotEmpty) {
+      var bytes = _coverCache[num];
+      if (bytes == null) {
+        final res = await fetchCover(net, m.covers, _log);
+        if (res != null) {
+          bytes = res.$1;
+          if (_coverCache.length >= 20) {
+            _coverCache.remove(_coverCache.keys.first);
+          }
+          _coverCache[num] = bytes;
+        }
+      }
+      if (bytes != null) {
+        final poster = await compute(makePoster, bytes);
+        await fs.writeBytes('$base-poster.jpg', poster ?? bytes);
+        await fs.writeBytes('$base-fanart.jpg', bytes);
+        _rec('$base-poster.jpg');
+        _rec('$base-fanart.jpg');
+        coverOk = true;
+      }
+    }
+
+    var stillsNote = '';
+    if (s.downloadStills) {
+      if (m.stills.isEmpty) {
+        stillsNote = '剧照：无';
+      } else {
+        try {
+          final parent = p.dirname(base);
+          final own = organized.isNotEmpty || tailMatches(parent, parts);
+          final dir = own
+              ? p.join(parent, 'extrafanart')
+              : p.join(parent, '$stem-extrafanart');
+          final existed = await fs.exists(dir);
+          final n = await downloadStills(
+              net, fs, m.stills, dir, s.stillsMax, _rec);
+          if (!existed && n > 0) {
+            (_batch?['dirs'] as List?)?.add(dir);
+          }
+          stillsNote = '剧照：$n 张';
+        } catch (e) {
+          _log('   · 剧照失败：${errText(e)}');
+          stillsNote = '剧照：✗';
+        }
+      }
+    }
+
+    await fs.writeBytes('$base.nfo', utf8.encode(buildNfo(m, tags)));
+    _rec('$base.nfo');
+
+    var subNote = '';
+    if (s.downloadSub) {
+      if (await hasSubtitle(fs, base)) {
+        subNote = '字幕：已有';
+      } else {
+        try {
+          final sub = await fetchSubtitle(net, s.subBases, num, _log, prefer: s.subLang);
+          if (sub != null) {
+            await fs.writeBytes('$base.${sub.$2}.srt', sub.$1);
+            _rec('$base.${sub.$2}.srt');
+            subNote = '字幕：✓';
+          } else {
+            subNote = '字幕：✗';
+          }
+        } catch (e) {
+          _log('   · 字幕：失败 ${errText(e)}');
+          subNote = '字幕：✗';
+        }
+      }
+    }
+
+    final tail = [
+      '来源：${m.sources.join(' + ')}',
+      '封面：${s.downloadCover ? (coverOk ? '✓' : '✗') : '未开启'}',
+      if (stillsNote.isNotEmpty) stillsNote,
+      if (s.translate) '翻译：${m.titleZh.isNotEmpty ? '✓' : '✗'}',
+      if (organized.isNotEmpty) '📁 $organized/',
+      if (subNote.isNotEmpty) subNote,
+      if (tags.isNotEmpty) '🏷 ${tags.join('/')}',
+    ].join('   ');
+    final orig = (m.titleZh.isNotEmpty && m.titleZh != m.title)
+        ? '\n   原题：${m.title}'
+        : '';
+    _log('✅ ${m.displayTitle}$orig\n   $tail');
+    return 0;
+  }
+
+  /// 只下载字幕（不刮削、不移动文件）。返回 0=成功 1=跳过 2=失败
+  Future<int> _subOne(Net net, Fs fs, String vpath) async {
+    final name = p.basename(vpath);
+    final base = p.withoutExtension(vpath);
+    if (await hasSubtitle(fs, base)) {
+      _log('⏭ 已有字幕，跳过：$name');
+      return 1;
+    }
+    final num = extractCode(name);
+    if (num == null) {
+      _failReason = '未识别番号';
+      _log('❓ 未识别番号：$name');
+      return 2;
+    }
+    _log('🔎 $num   ($name)');
+    try {
+      final sub = await fetchSubtitle(net, s.subBases, num, _log, prefer: s.subLang);
+      if (sub == null) {
+        _failReason = '没有找到字幕';
+        _log('   ✖ 没有找到字幕');
+        return 2;
+      }
+      final out = '$base.${sub.$2}.srt';
+      await fs.writeBytes(out, sub.$1);
+      _log('✅ 字幕已保存：${p.basename(out)}');
+      return 0;
+    } catch (e) {
+      _failReason = errText(e);
+      _log('   ✖ 字幕失败：$_failReason');
+      return 2;
+    }
+  }
+
+  /// 第一步：选择影片文件夹，并扫描里面的视频
+  Future<void> _pickFolder() async {
+    if (_running || _scanning) return;
+    _syncCfg();
+    final kind = s.source;
+    final granted = await _ensurePermission();
+    if (kind == 'local' && !granted) {
+      _log('❌ 没有获得「所有文件访问权限」。请在系统设置里给本应用开启后重试。');
+      return;
+    }
+    await _saveCfg();
+    setState(() => _scanning = true);
+
+    Fs? fs;
+    String? dir;
+    var files = <String>[];
+    try {
+      if (kind == 'smb') {
+        if (s.smbHost.isEmpty) {
+          _log('❌ 请先在设置里填写 SMB 服务器地址、用户名和密码');
+        } else {
+          _log('🔌 正在连接 ${s.smbHost} …');
+          final conn = await _openFs('smb');
+          fs = conn;
+          if (mounted) {
+            dir = await showDialog<String>(
+              context: context,
+              barrierDismissible: false,
+              builder: (_) => RemoteDirPicker(fs: conn, initial: s.smbPath),
+            );
+          }
+          if (dir != null) {
+            s.smbPath = dir;
+            await _saveCfg();
+          }
+        }
+      } else {
+        fs = LocalFs();
+        dir = await FilePicker.platform
+            .getDirectoryPath(dialogTitle: '选择存放影片的文件夹');
+      }
+      if (dir != null && fs != null) {
+        if (mounted) setState(() => _logs.clear());
+        _log('📂 正在扫描：$dir');
+        files = await scanVideos(fs, dir);
+      }
+    } catch (e) {
+      _log('❌ ${kind == 'smb' ? '连接失败' : '出错'}：${errText(e)}');
+      dir = null;
+    } finally {
+      await fs?.close();
+    }
+    if (!mounted) return;
+    setState(() {
+      _scanning = false;
+      if (dir != null) {
+        _selDir = dir;
+        _selKind = kind;
+        _files = files;
+        _failed.clear();
+        _done = 0;
+        _total = 0;
+      }
+    });
+    if (dir != null) {
+      _log(files.isEmpty
+          ? '已选择：$dir\n这个文件夹里没有找到视频文件'
+          : '已选择：$dir\n找到 ${files.length} 个视频文件，请在下方选择要执行的操作');
+    }
+  }
+
+  /// 重新扫描已选文件夹（文件被整理或移动后，列表会随之更新）
+  Future<void> _rescan() async {
+    final root = _selDir;
+    if (root == null || _running || _scanning) return;
+    _syncCfg();
+    setState(() => _scanning = true);
+    Fs? fs;
+    try {
+      fs = await _openFs(_selKind);
+      final fresh = await scanVideos(fs, root);
+      if (mounted) setState(() => _files = fresh);
+    } catch (e) {
+      _log('❌ 重新扫描失败：${errText(e)}');
+    } finally {
+      await fs?.close();
+      if (mounted) setState(() => _scanning = false);
+    }
+  }
+
+  /// 第二步：对已选择的文件夹执行操作（刮削 / 试运行 / 只下载字幕）
+  Future<void> _run({bool subsOnly = false, bool dry = false}) async {
+    final root = _selDir;
+    if (_running || _scanning || root == null) return;
+    _syncCfg();
+    final kind = _selKind;
+    await _saveCfg();
+
+    setState(() {
+      _running = true;
+      _cancel = false;
+      _done = 0;
+      _total = 0;
+      _logs.clear();
+      _failed.clear();
+    });
+    _log('影片刮削器 v$appVersion');
+
+    final Fs fsys;
+    try {
+      if (kind == 'smb') _log('🔌 正在连接 ${s.smbHost} …');
+      fsys = await _openFs(kind);
+    } catch (e) {
+      _log('❌ 连接失败：${errText(e)}');
+      if (mounted) setState(() => _running = false);
+      return;
+    }
+
+    _failKind = kind;
+    _cache.clear();
+    _coverCache.clear();
+    _batch = (subsOnly || dry)
+        ? null
+        : _newBatch(
+            '${DateTime.now().toString().substring(0, 16)}  ${p.basename(root)}',
+            kind);
+
+    _log('📂 $root'
+        '${subsOnly ? '（只下载字幕）' : dry ? '（试运行，不会改动任何文件）' : ''}');
+    if (Platform.isAndroid && s.keepAwake) unawaited(keepAwake(true));
+
+    final files = List<String>.of(_files);
+    if (mounted) setState(() => _total = files.length);
+    _log('共 ${files.length} 个视频文件');
+
+    final net = Net(s.proxy);
+    var ok = 0, skip = 0, fail = 0;
+    try {
+      for (final path in files) {
+        if (_cancel) {
+          _log('⏹ 已停止');
+          break;
+        }
+        var code = 2;
+        _failReason = '';
+        try {
+          code = subsOnly
+              ? await _subOne(net, fsys, path)
+              : await _processOne(net, fsys, path, dry: dry);
+        } catch (e) {
+          _failReason = errText(e);
+          _log('❌ 出错：$_failReason');
+        }
+        if (code == 0) ok++;
+        if (code == 1) skip++;
+        if (code == 2) {
+          fail++;
+          if (!subsOnly && !dry) {
+            _failed.add(_Fail(path, _failReason.isEmpty ? '失败' : _failReason));
+          }
+        }
+        if (_batch != null && code == 0) await _commitBatch();
+        if (mounted) setState(() => _done++);
+        if (code != 1) await Future.delayed(const Duration(milliseconds: 1500));
+      }
+    } finally {
+      net.close();
+      unawaited(keepAwake(false));
+    }
+    await _commitBatch(force: true);
+    _batch = null;
+
+    // 整理后文件位置会变，重新扫描一遍，保证下次操作的列表是最新的
+    var fresh = files;
+    if (!dry && !subsOnly) {
+      try {
+        fresh = await scanVideos(fsys, root);
+      } catch (_) {}
+    }
+    await fsys.close();
+
+    if (!Platform.isAndroid &&
+        s.autoLibrary &&
+        !dry &&
+        !subsOnly &&
+        kind == 'local' &&
+        ok > 0) {
+      final added = await libStore.addFolder(root);
+      unawaited(libStore.rescan());
+      if (added) _log('📚 已把这个文件夹加入影视库');
+    }
+
+    _log('${dry ? '📋 试运行结束' : '🎉 完成'}：'
+        '成功 $ok，跳过 $skip，失败/未识别 $fail'
+        '${_failed.isNotEmpty ? '（可点下方按钮手动输入番号重试）' : ''}');
+    if (mounted) {
+      setState(() {
+        _files = fresh;
+        _running = false;
+      });
+    }
+  }
+
+  /// 撤销上一次整理：文件移回原位，删除那次生成的 NFO/封面/剧照/字幕
+  Future<void> _undoLast() async {
+    if (_running) return;
+    final all = await loadJournal();
+    if (all.isEmpty) {
+      _log('没有可撤销的整理记录');
+      if (mounted) setState(() => _undoCount = 0);
+      return;
+    }
+    final b = all.last;
+    final kind = (b['fs'] as String?) ?? 'local';
+    final moves = (b['moves'] as List)
+        .map((e) => (e as List).cast<String>())
+        .toList();
+    final created = (b['created'] as List).cast<String>();
+    final dirs = (b['dirs'] as List).cast<String>();
+    if (!mounted) return;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('撤销上次整理？'),
+        content: Text('${b['label']}'
+            '${kind == 'smb' ? '（网络共享）' : ''}\n\n'
+            '将把 ${moves.length} 个文件移回原来的位置，'
+            '并删除这次生成的 ${created.length} 个 NFO / 封面 / 剧照 / 字幕文件。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('撤销')),
+        ],
+      ),
+    );
+    if (yes != true) return;
+
+    _syncCfg();
+    setState(() => _running = true);
+    _log('↩ 开始撤销：${b['label']}');
+    Fs? fs;
+    try {
+      fs = await _openFs(kind);
+      final f = fs;
+
+      // ① 先把文件移回原位。
+      //    顺序很重要：不能先删生成的 NFO / 封面 / 字幕，否则一旦移回失败，
+      //    就会留下「元数据已经没了、视频还在整理后的文件夹里」的半损坏状态。
+      final pending = <List<String>>[];
+      var back = 0;
+      for (final mv in moves.reversed) {
+        final from = mv[0], to = mv[1];
+        try {
+          if (!await f.exists(to) || await f.exists(from)) {
+            pending.add(mv);
+            continue;
+          }
+          await f.mkdirs(p.dirname(from));
+          await f.move(to, from);
+          back++;
+        } catch (e) {
+          pending.add(mv);
+          _log('   ⚠️ ${p.basename(to)} 无法移回：${errText(e)}');
+        }
+      }
+
+      // ② 只有全部移回成功，才清理这次生成的文件和新建的空文件夹
+      if (pending.isEmpty) {
+        for (final c in created) {
+          try {
+            if (await f.exists(c)) await f.delete(c);
+          } catch (_) {}
+        }
+        for (final d in dirs.reversed) {
+          try {
+            if (await f.exists(d) && (await f.list(d)).isEmpty) {
+              await f.delete(d);
+            }
+          } catch (_) {}
+        }
+        all.removeLast();
+      } else {
+        // ③ 有文件没移回：保留这条记录，只把还没移回的部分留下。
+        //    created / dirs 原样保留——这次一个生成物都不删，等下一次
+        //    （全部移回成功的那次）再统一清理，避免留下对不上号的孤儿文件。
+        all[all.length - 1] = <String, dynamic>{
+          ...b,
+          'label': '${b['label']}（未完成，还有 ${pending.length} 个文件没移回）',
+          'moves': pending.reversed.toList(),
+          'created': created,
+          'dirs': dirs,
+        };
+      }
+      await saveJournal(all);
+      if (_selDir != null && _selKind == kind) {
+        try {
+          final fresh = await scanVideos(f, _selDir!);
+          if (mounted) setState(() => _files = fresh);
+        } catch (_) {}
+      }
+      if (pending.isEmpty) {
+        _log('↩ 已撤销：移回 $back 个文件');
+      } else {
+        _log('↩ 部分撤销：移回 $back 个文件，${pending.length} 个没法移回'
+            '（已不在原处，或原位置已有同名文件）。\n'
+            '   记录已保留，排除问题后再点一次 ↩ 撤销即可继续。');
+      }
+      if (mounted) setState(() => _undoCount = all.length);
+    } catch (e) {
+      _log('❌ 撤销失败：${errText(e)}');
+    } finally {
+      await fs?.close();
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  /// 对失败的单个文件，手动指定番号后重试
+  Future<void> _retryOne(_Fail f, String input) async {
+    if (_running) return;
+    final num = extractCode(input) ?? input.trim().toUpperCase();
+    if (num.isEmpty) return;
+    _syncCfg();
+    setState(() {
+      _running = true;
+      _cancel = false;
+    });
+    _batch = _newBatch('手动处理 ${p.basename(f.path)}', _failKind);
+    Fs? fs;
+    final net = Net(s.proxy);
+    var code = 2;
+    try {
+      fs = await _openFs(_failKind);
+      code = await _processOne(net, fs, f.path, forceNum: num, overwrite: true);
+      if (code == 0 && _selDir != null && _selKind == _failKind) {
+        try {
+          final fresh = await scanVideos(fs, _selDir!);
+          if (mounted) setState(() => _files = fresh);
+        } catch (_) {}
+      }
+    } catch (e) {
+      _log('❌ 出错：${errText(e)}');
+    } finally {
+      net.close();
+      await fs?.close();
+    }
+    await _commitBatch(force: true);
+    _batch = null;
+    if (mounted) {
+      setState(() {
+        if (code == 0) _failed.remove(f);
+        _running = false;
+      });
+    }
+  }
+
+  Future<String?> _askNum(BuildContext ctx, _Fail f) {
+    final c = TextEditingController(text: extractCode(p.basename(f.path)) ?? '');
+    return showDialog<String>(
+      context: ctx,
+      builder: (dctx) => AlertDialog(
+        title: const Text('输入番号'),
+        content: TextField(
+          controller: c,
+          autofocus: true,
+          textCapitalization: TextCapitalization.characters,
+          onSubmitted: (v) => Navigator.pop(dctx, v),
+          decoration: const InputDecoration(
+            hintText: '例如 MVSD-696',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dctx),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dctx, c.text),
+              child: const Text('开始刮削')),
+        ],
+      ),
+    );
+  }
+
+  void _openFailed() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('点一下文件，手动输入番号后重试')),
+            for (final f in _failed)
+              ListTile(
+                title: Text(p.basename(f.path),
+                    maxLines: 2, overflow: TextOverflow.ellipsis),
+                subtitle: Text(f.reason),
+                trailing: const Icon(Icons.edit),
+                onTap: () async {
+                  final text = await _askNum(ctx, f);
+                  if (text == null || text.trim().isEmpty) return;
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  unawaited(_retryOne(f, text));
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _title(String t) => Padding(
+        padding: const EdgeInsets.only(top: 16, bottom: 6),
+        child: Text(t, style: const TextStyle(fontWeight: FontWeight.bold)),
+      );
+
+  Widget _field(TextEditingController c, String label,
+          {bool secret = false,
+          ValueChanged<String>? onChanged,
+          int maxLines = 1}) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: TextField(
+          controller: c,
+          obscureText: secret,
+          onChanged: onChanged,
+          maxLines: maxLines,
+          minLines: maxLines > 1 ? 3 : 1,
+          decoration: InputDecoration(
+            labelText: label,
+            border: const OutlineInputBorder(),
+            isDense: true,
+          ),
+        ),
+      );
+
+  /// 单独的字幕刮削：输入番号 → 列出候选 → 选择下载，不改动视频和 NFO
+  void _openSubtitleDialog() {
+    _syncCfg();
+    // 没选文件夹时按本机处理：SMB 还没连上，不应该往服务器路径里写
+    final kind = _selDir == null ? 'local' : _selKind;
+    final isSmb = kind == 'smb';
+    final dir = _selDir ?? p.join(dataDir, '字幕');
+    showDialog<void>(
+      context: context,
+      builder: (_) => SubtitleDialog(
+        proxy: s.proxy,
+        bases: s.subBases,
+        prefer: s.subLang,
+        videoPaths: _files,
+        initialDir: dir,
+        canPickDir: !isSmb,
+        onPickDir: () async {
+          if (isSmb) return null;
+          return FilePicker.platform.getDirectoryPath(dialogTitle: '选择字幕保存目录');
+        },
+        onSave: (bytes, name, dest) async {
+          if (kind == 'local' && !await _ensurePermission()) {
+            throw const ScrapeException('没有获得「所有文件访问权限」');
+          }
+          final fs = await _openFs(kind);
+          try {
+            await fs.mkdirs(dest);
+            final path = p.join(dest, name);
+            await fs.writeBytes(path, bytes);
+            return path;
+          } finally {
+            await fs.close();
+          }
+        },
+      ),
+    );
+  }
+
+  void _openSettings() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setM) => Padding(
+          padding: EdgeInsets.only(
+            left: 16,
+            right: 16,
+            top: 8,
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: _openDiag,
+                    icon: const Icon(Icons.network_check),
+                    label: const Text('测试连接'),
+                  ),
+                ),
+                _title('外观'),
+                SegmentedButton<ThemeMode>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(
+                        value: ThemeMode.system, label: Text('跟随系统')),
+                    ButtonSegment(value: ThemeMode.light, label: Text('浅色')),
+                    ButtonSegment(value: ThemeMode.dark, label: Text('夜间')),
+                  ],
+                  selected: {themeNotifier.value},
+                  onSelectionChanged: (v) {
+                    setM(() {
+                      themeNotifier.value = v.first;
+                      s.themeMode = themeToString(v.first);
+                    });
+                    _syncCfg();
+                    _saveCfg();
+                  },
+                ),
+                _title('刮削源（可多选，结果会合并）'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    FilterChip(
+                      label: const Text('JavBus'),
+                      selected: s.useJavbus,
+                      onSelected: (v) => setM(() => s.useJavbus = v),
+                    ),
+                    FilterChip(
+                      label: const Text('JavDB'),
+                      selected: s.useJavdb,
+                      onSelected: (v) => setM(() => s.useJavdb = v),
+                    ),
+                    FilterChip(
+                      label: const Text('Jav321'),
+                      selected: s.useJav321,
+                      onSelected: (v) => setM(() => s.useJav321 = v),
+                    ),
+                    FilterChip(
+                      label: const Text('DMM 资料+封面'),
+                      selected: s.useDmm,
+                      onSelected: (v) => setM(() => s.useDmm = v),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                _field(_javbusCtl, 'JavBus 主站网址'),
+                _field(_javbusBkCtl, 'JavBus 备用网址（每行一个，失效自动切换）',
+                    maxLines: 3),
+                _field(_javdbCtl, 'JavDB 主站网址'),
+                _field(_javdbBkCtl, 'JavDB 备用网址（每行一个，失效自动切换）',
+                    maxLines: 3),
+                _field(_proxyCtl, 'HTTP 代理（可留空），如 127.0.0.1:7890'),
+                if (Platform.isAndroid) ...[
+                _title('网络共享（SMB）：NAS / 电脑共享文件夹'),
+                const Text(
+                  '在主界面选择「网络共享」后，就能直接刮削 NAS 或电脑共享出来的视频。'
+                  '支持 SMB1 / SMB2.0 / SMB2.1。',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+                _field(_smbHostCtl, '服务器地址，如 192.168.1.100'),
+                _field(_smbUserCtl, '用户名（匿名共享可填 guest）'),
+                _field(_smbPassCtl, '密码', secret: true),
+                _field(_smbDomainCtl, '域 / 工作组（一般留空）'),
+                ],
+                _title('整理'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('刮削成功后整理到文件夹'),
+                  subtitle: const Text('新建文件夹，把视频和资料一起移进去'),
+                  value: s.organize,
+                  onChanged: (v) => setM(() => s.organize = v),
+                ),
+                if (s.organize) ...[
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final pr in const [
+                        ['番号', '{番号}'],
+                        ['番号+标题', '{番号} {标题}'],
+                        ['原文件名', '{原文件名}'],
+                        ['演员/番号', '{演员}/{番号}'],
+                        ['演员/番号+标题', '{演员}/{番号} {标题}'],
+                      ])
+                        ChoiceChip(
+                          label: Text(pr[0]),
+                          selected: _tplCtl.text.trim() == pr[1],
+                          onSelected: (_) => setM(() => _tplCtl.text = pr[1]),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  _field(_tplCtl, '文件夹命名模板', onChanged: (_) => setM(() {})),
+                  Text(
+                    '可用：{番号} {标题} {原标题} {演员} {年份} {日期} {厂商} {系列} {导演} {原文件名}\n'
+                    '用 / 表示多层文件夹，例如 {演员}/{番号}（按演员分类）。'
+                    '演员超过 3 位归入「多人作品」。\n'
+                    '示例结果：${_tplExample()}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('整理在视频所在文件夹'),
+                        selected: s.organizeBase != 'root',
+                        onSelected: (_) =>
+                            setM(() => s.organizeBase = 'here'),
+                      ),
+                      ChoiceChip(
+                        label: const Text('整理到所选根文件夹'),
+                        selected: s.organizeBase == 'root',
+                        onSelected: (_) =>
+                            setM(() => s.organizeBase = 'root'),
+                      ),
+                    ],
+                  ),
+                  const Text(
+                    '按演员分类时建议选「所选根文件夹」，不同子文件夹里的影片会统一归到一起。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('已有 NFO 的视频跳过'),
+                  value: s.skipExisting,
+                  onChanged: (v) => setM(() => s.skipExisting = v),
+                ),
+                if (!Platform.isAndroid)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('刮削后自动加入影视库'),
+                  subtitle: const Text('刮削成功后，把这个文件夹加入影视库并刷新'),
+                  value: s.autoLibrary,
+                  onChanged: (v) => setM(() => s.autoLibrary = v),
+                ),
+                if (Platform.isAndroid)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('处理时保持屏幕常亮'),
+                  subtitle: const Text('批量处理时防止息屏后被系统中断'),
+                  value: s.keepAwake,
+                  onChanged: (v) => setM(() => s.keepAwake = v),
+                ),
+                _title('图片'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('下载封面'),
+                  value: s.downloadCover,
+                  onChanged: (v) => setM(() => s.downloadCover = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('下载剧照'),
+                  subtitle: const Text('保存到 extrafanart 文件夹，Emby / Kodi 可当背景'),
+                  value: s.downloadStills,
+                  onChanged: (v) => setM(() => s.downloadStills = v),
+                ),
+                if (s.downloadStills)
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final n in const [5, 10, 20, 0])
+                        ChoiceChip(
+                          label: Text(n == 0 ? '全部' : '最多 $n 张'),
+                          selected: s.stillsMax == n,
+                          onSelected: (_) => setM(() => s.stillsMax = n),
+                        ),
+                    ],
+                  ),
+                _title('翻译'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('翻译标题和类别'),
+                  subtitle: const Text('原标题保留在 NFO 的 originaltitle 里；需要能访问谷歌翻译，可配合代理'),
+                  value: s.translate,
+                  onChanged: (v) => setM(() => s.translate = v),
+                ),
+                if (s.translate)
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final l in const [
+                        ['zh-CN', '简体中文'],
+                        ['zh-TW', '繁體中文'],
+                        ['en', 'English'],
+                      ])
+                        ChoiceChip(
+                          label: Text(l[1]),
+                          selected: s.trLang == l[0],
+                          onSelected: (_) => setM(() => s.trLang = l[0]),
+                        ),
+                    ],
+                  ),
+                _title('字幕'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('刮削时自动下载字幕'),
+                  subtitle: const Text('按下面的语言偏好自动挑一条；也可以单独刮削'),
+                  value: s.downloadSub,
+                  onChanged: (v) => setM(() => s.downloadSub = v),
+                ),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final l in const [
+                      ['zh-CN', '简体中文'],
+                      ['zh-TW', '繁体中文'],
+                      ['en', 'English'],
+                      ['any', '不限'],
+                    ])
+                      ChoiceChip(
+                        label: Text(l[1]),
+                        selected: s.subLang == l[0],
+                        onSelected: (_) => setM(() => s.subLang = l[0]),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _field(_subCtl, '字幕站主网址'),
+                _field(_subBkCtl, '字幕站备用网址（每行一个，失效自动切换）',
+                    maxLines: 3),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: _openSubtitleDialog,
+                    icon: const Icon(Icons.subtitles),
+                    label: const Text('单独刮削字幕（输入番号，挑选后下载）'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ).whenComplete(() {
+      _syncCfg();
+      _saveCfg();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (Platform.isAndroid) return _buildScrape(context);
+    return _withShortcuts(Scaffold(
+      body: Row(
+        children: [
+          NavigationRail(
+            selectedIndex: _tab,
+            onDestinationSelected: (i) => setState(() => _tab = i),
+            labelType: NavigationRailLabelType.all,
+            destinations: const [
+              NavigationRailDestination(
+                icon: Icon(Icons.auto_fix_high),
+                label: Text('刮削'),
+              ),
+              NavigationRailDestination(
+                icon: Icon(Icons.video_library),
+                label: Text('影视库'),
+              ),
+            ],
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            child: IndexedStack(
+              index: _tab,
+              children: [
+                _buildScrape(context),
+                LibraryPage(
+                  onRescrape: _rescrapeLibrary,
+                  onRescrapeStills: _rescrapeLibraryStills,
+                  onJournalChanged: _loadJournalInfo,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ));
+  }
+
+  /// 电脑版快捷键：Ctrl+1 / Ctrl+2 切换页面，Ctrl+F 搜索，F5 / Ctrl+R 重新扫描影视库
+  Widget _withShortcuts(Widget child) {
+    void rescan() {
+      if (_tab == 1) libStore.rescan();
+    }
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
+            setState(() => _tab = 0),
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
+            setState(() => _tab = 1),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft, control: true): () {
+          if (_tab == 1) libPageHook?.call(-1);
+        },
+        const SingleActivator(LogicalKeyboardKey.arrowRight, control: true): () {
+          if (_tab == 1) libPageHook?.call(1);
+        },
+        const SingleActivator(LogicalKeyboardKey.f5): rescan,
+        const SingleActivator(LogicalKeyboardKey.keyR, control: true): rescan,
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+          setState(() => _tab = 1);
+          WidgetsBinding.instance.addPostFrameCallback(
+              (_) => libSearchFocus.requestFocus());
+        },
+      },
+      child: Focus(autofocus: true, child: child),
+    );
+  }
+
+  Widget _buildScrape(BuildContext context) {
+    final busy = _running || _scanning;
+    final canRun = !busy && _selDir != null && _files.isNotEmpty;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('影片刮削器 v$appVersion'),
+        actions: [
+          IconButton(
+            tooltip: '字幕刮削（单独）',
+            icon: const Icon(Icons.subtitles_outlined),
+            onPressed: busy ? null : _openSubtitleDialog,
+          ),
+          IconButton(
+            tooltip: '测试连接',
+            icon: const Icon(Icons.network_check),
+            onPressed: busy ? null : _openDiag,
+          ),
+          IconButton(
+            tooltip: '撤销上次整理',
+            icon: const Icon(Icons.undo),
+            onPressed: (busy || _undoCount == 0) ? null : _undoLast,
+          ),
+          IconButton(
+            tooltip: '复制日志',
+            icon: const Icon(Icons.copy),
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: _logs.join('\n')));
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('日志已复制')),
+              );
+            },
+          ),
+          IconButton(
+            tooltip: '设置',
+            icon: const Icon(Icons.settings),
+            onPressed: busy ? null : _openSettings,
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          children: [
+            if (Platform.isAndroid)
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<String>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(
+                    value: 'local',
+                    label: Text('本机存储'),
+                    icon: Icon(Icons.phone_android),
+                  ),
+                  ButtonSegment(
+                    value: 'smb',
+                    label: Text('网络共享'),
+                    icon: Icon(Icons.dns),
+                  ),
+                ],
+                selected: {s.source},
+                onSelectionChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() {
+                          s.source = v.first;
+                          // 换了来源，之前选的文件夹就不适用了
+                          if (_selDir != null && _selKind != s.source) {
+                            _selDir = null;
+                            _files = [];
+                            _failed.clear();
+                          }
+                        });
+                        _saveCfg();
+                      },
+              ),
+            ),
+            const SizedBox(height: 8),
+            Card(
+              margin: EdgeInsets.zero,
+              child: ListTile(
+                leading: const Icon(Icons.folder_open),
+                title: Text(
+                  _selDir ?? '① 选择影片文件夹',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(_scanning
+                    ? '正在扫描…'
+                    : _selDir == null
+                        ? '先选文件夹，再选择下面的操作'
+                        : (_files.isEmpty
+                            ? '没有找到视频文件，点这里重新选择'
+                            : '找到 ${_files.length} 个视频　（点这里更换文件夹）')),
+                trailing: _selDir == null
+                    ? null
+                    : IconButton(
+                        tooltip: '重新扫描',
+                        icon: const Icon(Icons.refresh),
+                        onPressed: busy ? null : _rescan,
+                      ),
+                onTap: busy ? null : _pickFolder,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: canRun ? () => _run() : null,
+                    icon: const Icon(Icons.play_arrow),
+                    label: Text(_running ? '处理中…' : '② 开始刮削'),
+                  ),
+                ),
+                if (_running) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: () => setState(() => _cancel = true),
+                    child: const Text('停止'),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: canRun ? () => _run(dry: true) : null,
+                    icon: const Icon(Icons.visibility),
+                    label: const Text('试运行预览'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    onPressed: canRun ? () => _run(subsOnly: true) : null,
+                    icon: const Icon(Icons.subtitles),
+                    label: const Text('只下载字幕'),
+                  ),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.tonalIcon(
+                  onPressed: canRun ? _runFixImages : null,
+                  icon: const Icon(Icons.crop_portrait),
+                  label: const Text('修复图片（横版图改名并裁出海报）'),
+                ),
+              ),
+            ),
+            if (_failed.isNotEmpty && !busy)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _openFailed,
+                    icon: const Icon(Icons.edit_note),
+                    label: Text('手动处理失败的 ${_failed.length} 个'),
+                  ),
+                ),
+              ),
+            if (_running || _total > 0) ...[
+              const SizedBox(height: 12),
+              LinearProgressIndicator(
+                value: _total == 0 ? null : _done / _total,
+              ),
+              const SizedBox(height: 4),
+              Text('$_done / $_total'),
+            ],
+            const SizedBox(height: 8),
+            Expanded(
+              child: SelectionArea(
+                child: ListView.builder(
+                  controller: _scroll,
+                  itemCount: _logs.length,
+                  itemBuilder: (_, i) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Text(_logs[i], style: const TextStyle(fontSize: 13)),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 失败的文件（可以手动输入番号重试）
+class _Fail {
+  final String path;
+  final String reason;
+  _Fail(this.path, this.reason);
+}
